@@ -50,18 +50,22 @@ python3 scripts/pack-nupkg.py osx-arm64 out versions.json dist
 
 ## Local Windows Build (`win-x64` / `win-arm64`)
 
-1. Open a **Developer Command Prompt for VS** targeting `x64` (for `win-x64`) or `arm64` (for `win-arm64`) so `cl.exe` and `link.exe` are on `PATH`.
-2. Ensure Python has `meson` and `ninja` installed:
+1. Open a **Developer Command Prompt for VS** targeting `x64` (for `win-x64`) or `arm64` / `amd64_arm64` (for `win-arm64`) so MSVC `cl.exe` and `link.exe` are on `PATH`.
+2. Ensure native Windows Python 3.12+ (matching your target architecture) has `meson` and `ninja` installed:
    ```powershell
    python -m pip install --no-cache-dir meson ninja
    ```
-3. In **MSYS2 bash** with the MSVC environment inherited (`MSYSTEM=MSYS`, `MSYS2_PATH_TYPE=inherit`) and packages `make diffutils pkgconf gnupg curl xz tar` installed (plus `nasm` for `win-x64`):
+3. In **MSYS2 bash** with the MSVC environment inherited (`MSYSTEM=MSYS`, `MSYS2_PATH_TYPE=inherit`) and packages `make diffutils pkgconf gnupg curl xz tar` installed (plus `nasm` for `win-x64`), fetch sources and build the shared libraries:
    ```bash
    RID=win-x64  # or win-arm64
    ./scripts/fetch-and-verify.sh versions.json keys work
    ./scripts/build-windows.sh "$RID" work out
-   python3 scripts/smoke-test.py "$RID" out test-samples versions.json
-   python3 scripts/pack-nupkg.py "$RID" out versions.json dist
+   ```
+4. Back in native Windows PowerShell or CMD (with native Python matching `$RID`), smoke-test and pack the `.nupkg`:
+   ```powershell
+   $rid = "win-x64"  # or "win-arm64" on an ARM64 machine
+   python scripts/smoke-test.py $rid out test-samples versions.json
+   python scripts/pack-nupkg.py $rid out versions.json dist
    ```
 
 ## What `scripts/smoke-test.py` Verifies

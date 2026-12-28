@@ -14,8 +14,30 @@ SOURCES_DIR="${WORK_DIR}/sources"
 SRC_DIR="${WORK_DIR}/src"
 mkdir -p "$SOURCES_DIR" "$SRC_DIR"
 
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys' >/dev/null 2>&1; then
+  PYTHON="python3"
+elif command -v python >/dev/null 2>&1 && python -c 'import sys' >/dev/null 2>&1; then
+  PYTHON="python"
+else
+  echo "No working python3 or python found on PATH" >&2
+  exit 1
+fi
+
+IS_WIN_PYTHON=0
+if "$PYTHON" -c 'import sys; sys.exit(0 if sys.platform == "win32" else 1)'; then
+  IS_WIN_PYTHON=1
+fi
+
+py_path() {
+  if [[ "$IS_WIN_PYTHON" -eq 1 ]] && command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
 read_field() {
-  python3 - "$VERSIONS_JSON" "$1" "$2" <<'PY'
+  "$PYTHON" - "$(py_path "$VERSIONS_JSON")" "$1" "$2" <<'PY' | tr -d '\r'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 print(data[sys.argv[2]][sys.argv[3]])
@@ -26,7 +48,7 @@ verify_sha256() {
   local file="$1"
   local expected="$2"
   local actual
-  actual=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$file")
+  actual=$("$PYTHON" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$(py_path "$file")" | tr -d '\r')
   if [[ "$actual" != "$expected" ]]; then
     echo "SHA-256 mismatch for ${file}: expected ${expected}, got ${actual}" >&2
     exit 1
@@ -39,7 +61,7 @@ download_checked() {
   local sha256="$3"
   if [[ -f "$out" ]] && [[ -n "$sha256" ]]; then
     local existing
-    existing=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$out")
+    existing=$("$PYTHON" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$(py_path "$out")" | tr -d '\r')
     if [[ "$existing" == "$sha256" ]]; then
       echo "Using cached verified file: $(basename "$out")"
       return 0
@@ -87,7 +109,11 @@ if [[ ! -f "$KEY_FILE" ]]; then
 fi
 
 TMP_GNUPG="$(mktemp -d)"
-trap 'rm -rf "$TMP_GNUPG"' EXIT
+cleanup_gnupg() {
+  GNUPGHOME="$TMP_GNUPG" gpgconf --kill all >/dev/null 2>&1 || true
+  rm -rf "$TMP_GNUPG" 2>/dev/null || true
+}
+trap cleanup_gnupg EXIT
 chmod 700 "$TMP_GNUPG"
 
 GNUPGHOME="$TMP_GNUPG" gpg --batch --quiet --import "$KEY_FILE"

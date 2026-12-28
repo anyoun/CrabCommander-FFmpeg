@@ -232,13 +232,19 @@ jobs:
           name: verified-versions
           path: .
 
+      - name: Setup native Python (${{ matrix.arch }})
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+
       - name: Configure MSVC toolchain
-        uses: ilammy/msvc-dev-cmd@7defe9254715b088f12dddd9942945a3d75cdad5 # v1.9.0
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: ${{ matrix.arch }}
 
       - name: Setup MSYS2 build utilities
-        uses: msys2/setup-msys2@f84a36b4009b96413f91c01441130855db9392e5 # v2.9.0
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: MSYS
           path-type: inherit
@@ -249,21 +255,28 @@ jobs:
         shell: pwsh
         run: python -m pip install --no-cache-dir meson ninja
 
-      - name: Fetch, build, smoke-test, and pack
+      - name: Fetch and build decoder-only FFmpeg
         shell: msys2 {0}
+        env:
+          RID: ${{ matrix.rid }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(cygpath -u "${RUNNER_TEMP}")/ffmpeg-work"
+          OUT_DIR="$(cygpath -u "${RUNNER_TEMP}")/ffmpeg-out"
+          chmod +x scripts/fetch-and-verify.sh scripts/build-windows.sh
+          ./scripts/fetch-and-verify.sh versions.json keys "$WORK_DIR"
+          ./scripts/build-windows.sh "$RID" "$WORK_DIR" "$OUT_DIR"
+
+      - name: Smoke-test and pack NuGet package
+        shell: pwsh
         env:
           RID: ${{ matrix.rid }}
           REPO_URL: https://github.com/${{ github.repository }}
         run: |
-          set -euo pipefail
-          # Keep MSVC cl.exe and link.exe ahead of MSYS2 /usr/bin/link.exe.
-          WORK_DIR="$(cygpath -u "${RUNNER_TEMP}")/ffmpeg-work"
-          OUT_DIR="$(cygpath -u "${RUNNER_TEMP}")/ffmpeg-out"
-          chmod +x scripts/fetch-and-verify.sh scripts/build-windows.sh scripts/smoke-test.py scripts/pack-nupkg.py
-          ./scripts/fetch-and-verify.sh versions.json keys "$WORK_DIR"
-          ./scripts/build-windows.sh "$RID" "$WORK_DIR" "$OUT_DIR"
-          python3 scripts/smoke-test.py "$RID" "$OUT_DIR" test-samples versions.json
-          python3 scripts/pack-nupkg.py "$RID" "$OUT_DIR" versions.json dist --repo-url "$REPO_URL"
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'ffmpeg-out'
+          python scripts/smoke-test.py $env:RID $outDir test-samples versions.json
+          python scripts/pack-nupkg.py $env:RID $outDir versions.json dist --repo-url $env:REPO_URL
 
       - name: Upload NuGet package artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
