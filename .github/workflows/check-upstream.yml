@@ -1,0 +1,199 @@
+name: Check Upstream FFmpeg 9.0.x & Auto-Release
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: check-upstream-ffmpeg
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check ffmpeg.org for newer 9.0.x release
+    runs-on: ubuntu-24.04
+    outputs:
+      needs_update: ${{ steps.check.outputs.needs_update }}
+      new_version: ${{ steps.check.outputs.new_version }}
+      new_sha256: ${{ steps.check.outputs.new_sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Query ffmpeg.org and verify PGP signature
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess, tempfile
+
+          cur_data = json.load(open("versions.json", encoding="utf-8"))
+          cur_ver = cur_data["ffmpeg"]["version"]
+          branch = cur_data["ffmpeg"]["branch"]
+          fpr = cur_data["ffmpeg"]["gpg_fingerprint"]
+
+          def ver_tuple(v: str) -> tuple[int, ...]:
+              return tuple(int(p) for p in v.split("."))
+
+          html = subprocess.check_output(
+              ["curl", "-4", "-sSLf", "--retry", "3", "https://ffmpeg.org/releases/"],
+              text=True,
+          )
+          pat = re.compile(rf"ffmpeg-({re.escape(branch)}\.[0-9]+)\.tar\.xz")
+          candidates = sorted(set(pat.findall(html)), key=ver_tuple)
+          if not candidates:
+              raise SystemExit(f"No ffmpeg-{branch}.x releases found on ffmpeg.org/releases/")
+          latest = candidates[-1]
+          print(f"Current: {cur_ver}, Latest on {branch}.x: {latest}")
+
+          if ver_tuple(latest) <= ver_tuple(cur_ver):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("needs_update=false\n")
+              raise SystemExit(0)
+
+          # Download candidate tarball + .asc and verify official FFmpeg PGP signature BEFORE building!
+          with tempfile.TemporaryDirectory() as td:
+              tar_path = os.path.join(td, f"ffmpeg-{latest}.tar.xz")
+              asc_path = tar_path + ".asc"
+              subprocess.check_call(["curl", "-4", "-sSLf", "--retry", "3", "-o", tar_path, f"https://ffmpeg.org/releases/ffmpeg-{latest}.tar.xz"])
+              subprocess.check_call(["curl", "-4", "-sSLf", "--retry", "3", "-o", asc_path, f"https://ffmpeg.org/releases/ffmpeg-{latest}.tar.xz.asc"])
+
+              gnupg_home = os.path.join(td, "gnupg")
+              os.makedirs(gnupg_home, mode=0o700)
+              env = {**os.environ, "GNUPGHOME": gnupg_home}
+              subprocess.check_call(["gpg", "--batch", "--quiet", "--import", "keys/ffmpeg-release-signing.asc"], env=env)
+              status = subprocess.check_output(["gpg", "--batch", "--status-fd", "1", "--verify", asc_path, tar_path], env=env, text=True)
+              if f"VALIDSIG {fpr} " not in status:
+                  raise SystemExit(f"PGP verification failed for ffmpeg-{latest}.tar.xz!")
+
+              sha256 = hashlib.sha256(open(tar_path, "rb").read()).hexdigest()
+              print(f"Verified candidate ffmpeg-{latest}.tar.xz (PGP={fpr}, sha256={sha256})")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("needs_update=true\n")
+              out.write(f"new_version={latest}\n")
+              out.write(f"new_sha256={sha256}\n")
+          PY
+
+  build:
+    name: Build & smoke-test candidate (5 RIDs)
+    needs: check
+    if: needs.check.outputs.needs_update == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      ffmpeg_version: ${{ needs.check.outputs.new_version }}
+      ffmpeg_sha256: ${{ needs.check.outputs.new_sha256 }}
+      upload_sources: true
+
+  commit-and-publish:
+    name: Commit, tag, attest, release, and push to NuGet.org
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Download verified versions.json
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-versions
+          path: .
+
+      - name: Download NuGet packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nupkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download verified upstream sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: upstream-sources
+          path: dist/sources
+
+      - name: Verify package set and generate SHA256SUMS
+        shell: bash
+        env:
+          NEW_VERSION: ${{ needs.check.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          for rid in linux-x64 linux-arm64 osx-arm64 win-x64 win-arm64; do
+            f="dist/CrabCommander.FFmpeg.Native.${rid}.${NEW_VERSION}.nupkg"
+            if [[ ! -f "$f" ]]; then
+              echo "::error::Missing expected package: ${f}"
+              exit 1
+            fi
+          done
+          (cd dist && sha256sum CrabCommander.FFmpeg.Native.*.nupkg sources/* > SHA256SUMS)
+
+      - name: Commit updated versions.json and push tag
+        shell: bash
+        env:
+          NEW_VERSION: ${{ needs.check.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add versions.json
+          git commit -m "Update FFmpeg to ${NEW_VERSION}"
+          git tag -a "v${NEW_VERSION}" -m "FFmpeg decoder-only native ${NEW_VERSION}"
+          git push origin main "refs/tags/v${NEW_VERSION}"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/CrabCommander.FFmpeg.Native.*.nupkg'
+
+      - name: Create GitHub Release (packages + LGPL corresponding sources)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_VERSION: ${{ needs.check.outputs.new_version }}
+        run: |
+          set -euo pipefail
+          gh release create "v${NEW_VERSION}" \
+            dist/CrabCommander.FFmpeg.Native.*.nupkg \
+            dist/SHA256SUMS \
+            dist/sources/* \
+            --title "FFmpeg Decoder-Only Native v${NEW_VERSION}" \
+            --generate-notes \
+            --verify-tag
+
+      - name: Setup .NET SDK
+        if: vars.NUGET_USER != ''
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: NuGet.org OIDC Trusted Publishing Login
+        id: nuget-login
+        if: vars.NUGET_USER != ''
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER }}
+
+      - name: Push packages to NuGet.org
+        if: vars.NUGET_USER != ''
+        shell: bash
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          dotnet nuget push "dist/CrabCommander.FFmpeg.Native.*.nupkg" \
+            --api-key "$NUGET_API_KEY" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
