@@ -79,18 +79,30 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.meta.outputs.tag }}
           EVENT_NAME: ${{ github.event_name }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          args=("$TAG" dist/CrabCommander.FFmpeg.Native.*.nupkg dist/SHA256SUMS dist/sources/* --title "FFmpeg Decoder-Only Native $TAG" --generate-notes)
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            args+=(--verify-tag)
+          assets=(dist/CrabCommander.FFmpeg.Native.*.nupkg dist/SHA256SUMS dist/sources/*)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; updating assets with --clobber."
+            gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            args+=(--target "$TARGET_SHA")
+            args=("$TAG" "${assets[@]}" --title "FFmpeg Decoder-Only Native $TAG" --generate-notes)
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              args+=(--verify-tag)
+            else
+              args+=(--target "$TARGET_SHA")
+            fi
+            gh release create "${args[@]}"
           fi
-          gh release create "${args[@]}"
+
+      - name: Notify if NuGet.org push is skipped
+        if: (github.event_name == 'push' || inputs.publish_nuget == true) && vars.NUGET_USER == ''
+        shell: bash
+        run: echo "::notice::Skipping NuGet.org push because repository variable NUGET_USER is not set."
 
       - name: Setup .NET SDK
         if: (github.event_name == 'push' || inputs.publish_nuget == true) && vars.NUGET_USER != ''
@@ -112,7 +124,10 @@ jobs:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           set -euo pipefail
-          dotnet nuget push "dist/CrabCommander.FFmpeg.Native.*.nupkg" \
-            --api-key "$NUGET_API_KEY" \
-            --source https://api.nuget.org/v3/index.json \
-            --skip-duplicate
+          for pkg in dist/CrabCommander.FFmpeg.Native.*.nupkg; do
+            echo "Pushing ${pkg} ..."
+            dotnet nuget push "$pkg" \
+              --api-key "$NUGET_API_KEY" \
+              --source https://api.nuget.org/v3/index.json \
+              --skip-duplicate
+          done

@@ -162,16 +162,21 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           NEW_VERSION: ${{ needs.check.outputs.new_version }}
         run: |
           set -euo pipefail
-          gh release create "v${NEW_VERSION}" \
-            dist/CrabCommander.FFmpeg.Native.*.nupkg \
-            dist/SHA256SUMS \
-            dist/sources/* \
-            --title "FFmpeg Decoder-Only Native v${NEW_VERSION}" \
-            --generate-notes \
-            --verify-tag
+          tag="v${NEW_VERSION}"
+          assets=(dist/CrabCommander.FFmpeg.Native.*.nupkg dist/SHA256SUMS dist/sources/*)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists; updating assets with --clobber."
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --title "FFmpeg Decoder-Only Native ${tag}" \
+              --generate-notes \
+              --verify-tag
+          fi
 
       - name: Setup .NET SDK
         if: vars.NUGET_USER != ''
@@ -193,7 +198,10 @@ jobs:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           set -euo pipefail
-          dotnet nuget push "dist/CrabCommander.FFmpeg.Native.*.nupkg" \
-            --api-key "$NUGET_API_KEY" \
-            --source https://api.nuget.org/v3/index.json \
-            --skip-duplicate
+          for pkg in dist/CrabCommander.FFmpeg.Native.*.nupkg; do
+            echo "Pushing ${pkg} ..."
+            dotnet nuget push "$pkg" \
+              --api-key "$NUGET_API_KEY" \
+              --source https://api.nuget.org/v3/index.json \
+              --skip-duplicate
+          done
