@@ -10,9 +10,14 @@ NuGet package (.nupkg):
 
 import argparse
 import json
+import unicodedata
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import List, Set
+
+LICENSE_EXPRESSION = "LGPL-2.1-or-later"
+LICENSE_URL = f"https://licenses.nuget.org/{LICENSE_EXPRESSION}"
 
 EXPECTED_LIBS = {
     "linux-x64": ["libavutil.so.61", "libavcodec.so.63", "libavformat.so.63", "libswresample.so.7", "libswscale.so.10"],
@@ -69,7 +74,8 @@ def build_nuspec(pkg_id: str, pkg_ver: str, rid: str, versions: dict, repo_url: 
     <version>{pkg_ver}</version>
     <authors>Will Thomas; FFmpeg; VideoLAN (dav1d); Mark Adler (zlib)</authors>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
-    <license type="expression">LGPL-2.1-or-later</license>
+    <license type="expression">{LICENSE_EXPRESSION}</license>
+    <licenseUrl>{LICENSE_URL}</licenseUrl>
     <projectUrl>{repo_url}</projectUrl>
     <description>Auditable, decoder-only LGPL-2.1-or-later FFmpeg {ff['version']} native shared libraries (avutil-61, avcodec-63, avformat-63, swresample-7, swscale-10) with statically linked dav1d {dav['version']} and zlib {zl['version']} for {rid}. Pure data-only package with zero MSBuild targets and zero managed assemblies.</description>
     <tags>ffmpeg native decoder-only lgpl {rid}</tags>
@@ -146,6 +152,156 @@ THIRD-PARTY LICENSE SUMMARY
 """
 
 
+def _strip_ns(tag: str) -> str:
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def validate_nupkg(nupkg_path: Path, rid: str, expected_id: str, expected_version: str) -> None:
+    """Validate NuGet.org metadata, OPC integrity, and pure data-only security invariants."""
+    expected_nuspec_name = f"{expected_id}.nuspec"
+    expected_native_files = set(EXPECTED_LIBS[rid]) | {"FFmpeg-THIRD-PARTY-NOTICES.txt"}
+    expected_native_prefix = f"runtimes/{rid}/native/"
+
+    with zipfile.ZipFile(nupkg_path, "r") as zf:
+        infos = zf.infolist()
+        names = [info.filename for info in infos]
+
+        # 1. No duplicate ZIP entries and every entry's actual byte length matches ZipInfo.file_size.
+        seen: Set[str] = set()
+        for info in infos:
+            if info.filename in seen:
+                raise AssertionError(f"Duplicate ZIP entry in {nupkg_path.name}: {info.filename}")
+            seen.add(info.filename)
+            raw = zf.read(info.filename)
+            if len(raw) != info.file_size:
+                raise AssertionError(
+                    f"Size mismatch for {info.filename}: header={info.file_size}, actual={len(raw)}"
+                )
+
+        # 2. Pure data-only security checks.
+        for name in names:
+            low = name.lower()
+            for forbidden_dir in ("build/", "buildtransitive/", "tools/", "analyzers/"):
+                if low.startswith(forbidden_dir):
+                    raise AssertionError(f"Forbidden directory entry in .nupkg: {name}")
+            if low.endswith(".targets") or low.endswith(".props"):
+                raise AssertionError(f"Forbidden MSBuild file in .nupkg: {name}")
+            if low.startswith("lib/") and name != "lib/net8.0/_._":
+                raise AssertionError(f"Unexpected entry under lib/ (must be data-only): {name}")
+
+        actual_native = {
+            name[len(expected_native_prefix):]
+            for name in names
+            if name.startswith(expected_native_prefix)
+        }
+        if actual_native != expected_native_files:
+            raise AssertionError(
+                f"Unexpected native files under {expected_native_prefix}: "
+                f"expected {sorted(expected_native_files)}, got {sorted(actual_native)}"
+            )
+        extra_runtime_entries = [
+            name for name in names
+            if name.startswith("runtimes/") and not name.startswith(expected_native_prefix)
+        ]
+        if extra_runtime_entries:
+            raise AssertionError(f"Unexpected runtimes/ entries: {extra_runtime_entries}")
+
+        # 3. Exactly one root .nuspec, valid UTF-8 NFC normalized.
+        nuspec_candidates = [n for n in names if n.lower().endswith(".nuspec")]
+        if nuspec_candidates != [expected_nuspec_name]:
+            raise AssertionError(
+                f"Expected single root nuspec [{expected_nuspec_name}], got {nuspec_candidates}"
+            )
+        nuspec_text = zf.read(expected_nuspec_name).decode("utf-8")
+        if unicodedata.normalize("NFC", nuspec_text) != nuspec_text:
+            raise AssertionError(f"{expected_nuspec_name} is not Unicode NFC normalized")
+
+        root = ET.fromstring(nuspec_text)
+        metadata = None
+        for child in root:
+            if _strip_ns(child.tag) == "metadata":
+                metadata = child
+                break
+        if metadata is None:
+            raise AssertionError(f"Missing <metadata> in {expected_nuspec_name}")
+
+        fields = {}
+        license_elem = None
+        repo_elem = None
+        for child in metadata:
+            tag = _strip_ns(child.tag)
+            fields[tag] = (child.text or "").strip()
+            if tag == "license":
+                license_elem = child
+            elif tag == "repository":
+                repo_elem = child
+
+        if fields.get("id") != expected_id:
+            raise AssertionError(f"<id> mismatch: expected {expected_id}, got {fields.get('id')!r}")
+        if fields.get("version") != expected_version:
+            raise AssertionError(
+                f"<version> mismatch: expected {expected_version}, got {fields.get('version')!r}"
+            )
+        if not fields.get("authors"):
+            raise AssertionError("Missing or empty <authors>")
+        if not fields.get("description"):
+            raise AssertionError("Missing or empty <description>")
+
+        if license_elem is None or license_elem.attrib.get("type") != "expression":
+            raise AssertionError("Missing <license type=\"expression\">")
+        license_expr = (license_elem.text or "").strip()
+        if not license_expr:
+            raise AssertionError("Empty <license type=\"expression\">")
+        expected_license_url = f"https://licenses.nuget.org/{license_expr}"
+        if fields.get("licenseUrl") != expected_license_url:
+            raise AssertionError(
+                f"<licenseUrl> must be {expected_license_url!r} when <license type=\"expression\"> "
+                f"is {license_expr!r}, got {fields.get('licenseUrl')!r}"
+            )
+
+        if not fields.get("projectUrl", "").startswith("https://"):
+            raise AssertionError(f"<projectUrl> must start with https://, got {fields.get('projectUrl')!r}")
+        if repo_elem is None or repo_elem.attrib.get("type") != "git":
+            raise AssertionError("Missing <repository type=\"git\">")
+        if not repo_elem.attrib.get("url", "").startswith("https://"):
+            raise AssertionError(
+                f"<repository url> must start with https://, got {repo_elem.attrib.get('url')!r}"
+            )
+
+        # 4. _rels/.rels manifest relationship check.
+        if "_rels/.rels" not in seen:
+            raise AssertionError("Missing _rels/.rels")
+        rels_root = ET.fromstring(zf.read("_rels/.rels").decode("utf-8"))
+        manifest_targets = [
+            el.attrib.get("Target")
+            for el in rels_root
+            if _strip_ns(el.tag) == "Relationship"
+            and el.attrib.get("Type") == "http://schemas.microsoft.com/packaging/2010/07/manifest"
+        ]
+        if manifest_targets != [f"/{expected_nuspec_name}"]:
+            raise AssertionError(
+                f"Expected manifest Target [/{expected_nuspec_name}], got {manifest_targets}"
+            )
+
+        # 5. [Content_Types].xml covers every non-empty file extension.
+        if "[Content_Types].xml" not in seen:
+            raise AssertionError("Missing [Content_Types].xml")
+        ct_root = ET.fromstring(zf.read("[Content_Types].xml").decode("utf-8"))
+        declared_exts = {
+            el.attrib.get("Extension", "").lower()
+            for el in ct_root
+            if _strip_ns(el.tag) == "Default"
+        }
+        for name in names:
+            if name in ("[Content_Types].xml",):
+                continue
+            ext = Path(name).suffix.lstrip(".").lower()
+            if ext and ext not in declared_exts:
+                raise AssertionError(
+                    f"[Content_Types].xml missing <Default Extension=\"{ext}\"> for {name}"
+                )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Pack decoder-only FFmpeg shared libs into a pure data-only .nupkg.")
     parser.add_argument("rid", choices=sorted(EXPECTED_LIBS.keys()))
@@ -185,9 +341,11 @@ def main() -> int:
         for p in lib_paths:
             zf.write(p, arcname=f"runtimes/{args.rid}/native/{p.name}")
 
+    validate_nupkg(nupkg_path, args.rid, pkg_id, pkg_ver)
+
     raw_mb = sum(p.stat().st_size for p in lib_paths) / (1024 * 1024)
     pkg_mb = nupkg_path.stat().st_size / (1024 * 1024)
-    print(f"Packed {nupkg_path.name}: {pkg_mb:.2f} MB compressed ({raw_mb:.2f} MB raw, {len(lib_paths)} libs, 0 targets, 0 DLLs)")
+    print(f"Packed & validated {nupkg_path.name}: {pkg_mb:.2f} MB compressed ({raw_mb:.2f} MB raw, {len(lib_paths)} libs, 0 targets, 0 DLLs)")
     return 0
 
 

@@ -24,7 +24,8 @@ Instead of trusting prebuilt binaries or third-party NuGet packages with build-t
 | `scripts/build-unix.sh` | Builds static `zlib` + `dav1d` + decoder-only FFmpeg for `linux-x64`, `linux-arm64`, `osx-arm64` |
 | `scripts/build-windows.sh` | Builds static `zlib` + `dav1d` + decoder-only FFmpeg (`/MT`) for `win-x64`, `win-arm64` |
 | `scripts/smoke-test.py` | Verifies exact 5 libs, ABI versions, zero encoders, OS/GLIBC hygiene, and custom-AVIO demuxing |
-| `scripts/pack-nupkg.py` | Packs pure data-only `.nupkg` with `FFmpeg-THIRD-PARTY-NOTICES.txt` |
+| `scripts/pack-nupkg.py` | Packs pure data-only `.nupkg` with `FFmpeg-THIRD-PARTY-NOTICES.txt` and validates NuGet.org metadata |
+| `scripts/test-pack-nupkg.py` | Offline validation tests for NuGet.org metadata, OPC structure, and zero-targets invariants |
 | `test-samples/` | Synthetic H.264, 10-bit HEVC, VP9, AV1, and zlib-MKV samples tested on every RID |
 | `docs/LOCAL-BUILD.md` | Instructions for running local builds, smoke tests, and workflow linting |
 | `.github/workflows/build.yml` | Reusable 5-RID native build & smoke-test pipeline |

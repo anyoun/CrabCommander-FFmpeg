@@ -90,6 +90,14 @@ CRABCOMMANDER_FFMPEG_BUNDLED_ONLY=1 \
   dotnet test Tests/Tests.csproj --filter "FullyQualifiedName~PreviewerPdfAndVideoTests"
 ```
 
+## Testing NuGet Packaging Locally (Fast Offline Check)
+
+Validate `.nupkg` generation, required NuGet.org metadata (including `<licenseUrl>`), OPC structure, and zero-targets invariants across all 5 RIDs in under a second without building FFmpeg:
+
+```bash
+python3 scripts/test-pack-nupkg.py
+```
+
 ## Linting GitHub Actions Workflows
 
 Validate all workflows under `.github/workflows/` with `actionlint` (replace `podman` with `docker` if preferred):

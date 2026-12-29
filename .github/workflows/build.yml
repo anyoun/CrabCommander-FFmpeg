@@ -40,6 +40,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate NuGet packaging (all 5 RIDs)
+        shell: bash
+        run: python3 scripts/test-pack-nupkg.py
+
       - name: Apply optional FFmpeg version override
         id: meta
         shell: bash
